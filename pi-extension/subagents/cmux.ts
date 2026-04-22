@@ -3,10 +3,15 @@ import { promisify } from "node:util";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const execFileAsync = promisify(execFile);
 
-export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm";
+export type MuxBackend = "cmux" | "tmux" | "zellij" | "wezterm" | "prise";
+
+const priseHelperPath = fileURLToPath(new URL("./prise-helper.mjs", import.meta.url));
+
+const priseRunEvents = new Map<string, string>();
 
 const commandAvailability = new Map<string, boolean>();
 
@@ -27,9 +32,43 @@ function hasCommand(command: string): boolean {
   return available;
 }
 
+function priseServerSocketPath(): string {
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  return process.env.PI_PRISE_SOCKET || `/tmp/prise-${uid}.sock`;
+}
+
+function priseHelper(command: string, ...args: string[]): string {
+  return execFileSync(process.execPath, [priseHelperPath, command, ...args], {
+    encoding: "utf8",
+  }).trimEnd();
+}
+
+async function priseHelperAsync(command: string, ...args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, [priseHelperPath, command, ...args], {
+    encoding: "utf8",
+  });
+  return stdout.trimEnd();
+}
+
+async function priseHelperAsyncWithOptions(
+  command: string,
+  args: string[],
+  options?: { signal?: AbortSignal },
+): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, [priseHelperPath, command, ...args], {
+    encoding: "utf8",
+    signal: options?.signal,
+  });
+  return stdout.trimEnd();
+}
+
+function priseSurfaceId(surface: string): string {
+  return surface.startsWith("pty:") ? surface.slice("pty:".length) : surface;
+}
+
 function muxPreference(): MuxBackend | null {
   const pref = (process.env.PI_SUBAGENT_MUX ?? "").trim().toLowerCase();
-  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm") return pref;
+  if (pref === "cmux" || pref === "tmux" || pref === "zellij" || pref === "wezterm" || pref === "prise") return pref;
   return null;
 }
 
@@ -49,6 +88,10 @@ function isWezTermRuntimeAvailable(): boolean {
   return !!process.env.WEZTERM_UNIX_SOCKET && hasCommand("wezterm");
 }
 
+function isPriseRuntimeAvailable(): boolean {
+  return hasCommand("prise") && existsSync(priseServerSocketPath());
+}
+
 export function isCmuxAvailable(): boolean {
   return isCmuxRuntimeAvailable();
 }
@@ -65,12 +108,25 @@ export function isWezTermAvailable(): boolean {
   return isWezTermRuntimeAvailable();
 }
 
+export function isPriseAvailable(): boolean {
+  return isPriseRuntimeAvailable();
+}
+
+export function registerPriseRun(surface: string, eventFile: string): void {
+  priseRunEvents.set(surface, eventFile);
+}
+
+export function clearPriseRun(surface: string): void {
+  priseRunEvents.delete(surface);
+}
+
 export function getMuxBackend(): MuxBackend | null {
   const pref = muxPreference();
   if (pref === "cmux") return isCmuxRuntimeAvailable() ? "cmux" : null;
   if (pref === "tmux") return isTmuxRuntimeAvailable() ? "tmux" : null;
   if (pref === "zellij") return isZellijRuntimeAvailable() ? "zellij" : null;
   if (pref === "wezterm") return isWezTermRuntimeAvailable() ? "wezterm" : null;
+  if (pref === "prise") return isPriseRuntimeAvailable() ? "prise" : null;
 
   if (isCmuxRuntimeAvailable()) return "cmux";
   if (isTmuxRuntimeAvailable()) return "tmux";
@@ -97,7 +153,10 @@ export function muxSetupHint(): string {
   if (pref === "wezterm") {
     return "Start pi inside WezTerm.";
   }
-  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), or WezTerm.";
+  if (pref === "prise") {
+    return "Start pi inside Prise with `PI_SUBAGENT_MUX=prise`, and install the companion config from `docs/prise-init.lua`.";
+  }
+  return "Start pi inside cmux (`cmux pi`), tmux (`tmux new -A -s pi 'pi'`), zellij (`zellij --session pi`, then run `pi`), WezTerm, or Prise (`PI_SUBAGENT_MUX=prise` + `docs/prise-init.lua`).";
 }
 
 function requireMuxBackend(): MuxBackend {
@@ -115,6 +174,17 @@ function requireMuxBackend(): MuxBackend {
 export function isFishShell(): boolean {
   const shell = process.env.SHELL ?? "";
   return basename(shell) === "fish";
+}
+
+/**
+ * Detect if the terminal shell is nushell.
+ * Nushell can't run POSIX command syntax, so panes need to switch to bash.
+ */
+export function isNushell(): boolean {
+  if (process.env.NU_VERSION) return true;
+  const shell = process.env.SHELL ?? "";
+  const name = basename(shell);
+  return name === "nu" || name === "nushell";
 }
 
 /**
@@ -177,6 +247,49 @@ async function zellijActionAsync(args: string[], surface?: string): Promise<stri
 let cmuxSubagentPane: string | null = null;
 
 /**
+ * Tracked tmux session for subagents.
+ *
+ * First launch creates a split in the current window. Subsequent launches
+ * open new tmux windows in the same session instead of creating ever-narrower
+ * pane splits.
+ */
+let tmuxSubagentSession: string | null = null;
+
+function maybeStartCompatShell(surface: string): void {
+  if (!isNushell()) return;
+  // Subagent commands are currently emitted as POSIX shell syntax, so when the
+  // parent terminal runs nushell we switch the child pane/window to bash first.
+  sendCommand(surface, "bash -l");
+}
+
+function getTmuxSessionId(target: string): string {
+  return execFileSync("tmux", ["display-message", "-p", "-t", target, "#{session_id}"], {
+    encoding: "utf8",
+  }).trim();
+}
+
+function createTmuxWindow(name: string, session: string): string {
+  const pane = execFileSync(
+    "tmux",
+    ["new-window", "-t", session, "-n", name, "-P", "-F", "#{pane_id}"],
+    { encoding: "utf8" },
+  ).trim();
+
+  if (!pane.startsWith("%")) {
+    throw new Error(`Unexpected tmux new-window output: ${pane}`);
+  }
+
+  try {
+    execFileSync("tmux", ["select-pane", "-t", pane, "-T", name], { encoding: "utf8" });
+  } catch {
+    // Optional.
+  }
+
+  maybeStartCompatShell(pane);
+  return pane;
+}
+
+/**
  * Create a new terminal surface for a subagent.
  *
  * For cmux: the first call creates a right-split pane; subsequent calls add
@@ -188,6 +301,14 @@ let cmuxSubagentPane: string | null = null;
 export function createSurface(name: string): string {
   const backend = getMuxBackend();
 
+  if (backend === "prise") {
+    const ptyId = priseHelper("spawn-tab", name).trim();
+    if (!/^\d+$/.test(ptyId)) {
+      throw new Error(`Unexpected prise spawn-tab output: ${ptyId || "(empty)"}`);
+    }
+    return `pty:${ptyId}`;
+  }
+
   if (backend === "cmux" && cmuxSubagentPane) {
     // Verify the pane still exists before adding a tab to it
     try {
@@ -198,6 +319,15 @@ export function createSurface(name: string): string {
     } catch {}
     // Pane is gone — fall through to create a new split
     cmuxSubagentPane = null;
+  }
+
+  if (backend === "tmux" && tmuxSubagentSession) {
+    try {
+      if (getTmuxSessionId(tmuxSubagentSession) === tmuxSubagentSession) {
+        return createTmuxWindow(name, tmuxSubagentSession);
+      }
+    } catch {}
+    tmuxSubagentSession = null;
   }
 
   const surface = createSurfaceSplit(name, "right");
@@ -216,6 +346,14 @@ export function createSurface(name: string): string {
     } catch {}
   }
 
+  // For tmux, remember the session so future subagents become windows in the
+  // same session instead of additional splits.
+  if (backend === "tmux") {
+    try {
+      tmuxSubagentSession = getTmuxSessionId(surface);
+    } catch {}
+  }
+
   return surface;
 }
 
@@ -223,7 +361,7 @@ export function createSurface(name: string): string {
  * Create a new surface (tab) in an existing cmux pane.
  */
 function createSurfaceInPane(name: string, pane: string): string {
-  const out = execSync(`cmux new-surface --pane ${shellEscape(pane)}`, {
+  const out = execSync(`cmux new-surface --type terminal --pane ${shellEscape(pane)}`, {
     encoding: "utf8",
   }).trim();
   const match = out.match(/surface:\d+/);
@@ -234,6 +372,7 @@ function createSurfaceInPane(name: string, pane: string): string {
   execSync(`cmux rename-tab --surface ${shellEscape(surface)} ${shellEscape(name)}`, {
     encoding: "utf8",
   });
+  maybeStartCompatShell(surface);
   return surface;
 }
 
@@ -248,6 +387,16 @@ export function createSurfaceSplit(
 ): string {
   const backend = requireMuxBackend();
 
+  if (backend === "prise") {
+    void direction;
+    void fromSurface;
+    const ptyId = priseHelper("spawn-tab", name).trim();
+    if (!/^\d+$/.test(ptyId)) {
+      throw new Error(`Unexpected prise spawn-tab output: ${ptyId || "(empty)"}`);
+    }
+    return `pty:${ptyId}`;
+  }
+
   if (backend === "cmux") {
     const surfaceArg = fromSurface ? ` --surface ${shellEscape(fromSurface)}` : "";
     const out = execSync(`cmux new-split ${direction}${surfaceArg}`, {
@@ -261,6 +410,7 @@ export function createSurfaceSplit(
     execSync(`cmux rename-tab --surface ${shellEscape(surface)} ${shellEscape(name)}`, {
       encoding: "utf8",
     });
+    maybeStartCompatShell(surface);
     return surface;
   }
 
@@ -289,6 +439,8 @@ export function createSurfaceSplit(
     } catch {
       // Optional.
     }
+
+    maybeStartCompatShell(pane);
     return pane;
   }
 
@@ -374,6 +526,11 @@ export function createSurfaceSplit(
 export function renameCurrentTab(title: string): void {
   const backend = requireMuxBackend();
 
+  if (backend === "prise") {
+    priseHelper("rename-tab", title);
+    return;
+  }
+
   if (backend === "cmux") {
     const surfaceId = process.env.CMUX_SURFACE_ID;
     if (!surfaceId) throw new Error("CMUX_SURFACE_ID not set");
@@ -413,6 +570,11 @@ export function renameCurrentTab(title: string): void {
  */
 export function renameWorkspace(title: string): void {
   const backend = requireMuxBackend();
+
+  if (backend === "prise") {
+    priseHelper("rename-workspace", title);
+    return;
+  }
 
   if (backend === "cmux") {
     execSync(`cmux workspace-action --action rename --title ${shellEscape(title)}`, {
@@ -467,6 +629,11 @@ export function renameWorkspace(title: string): void {
 export function sendCommand(surface: string, command: string): void {
   const backend = requireMuxBackend();
 
+  if (backend === "prise") {
+    priseHelper("write-pty", priseSurfaceId(surface), command);
+    return;
+  }
+
   if (backend === "cmux") {
     execSync(`cmux send --surface ${shellEscape(surface)} ${shellEscape(command + "\n")}`, {
       encoding: "utf8",
@@ -496,6 +663,10 @@ export function sendCommand(surface: string, command: string): void {
  */
 export function readScreen(surface: string, lines = 50): string {
   const backend = requireMuxBackend();
+
+  if (backend === "prise") {
+    return priseHelper("read-screen", priseSurfaceId(surface), String(lines));
+  }
 
   if (backend === "cmux") {
     return execSync(`cmux read-screen --surface ${shellEscape(surface)} --lines ${lines}`, {
@@ -540,6 +711,10 @@ export function readScreen(surface: string, lines = 50): string {
 export async function readScreenAsync(surface: string, lines = 50): Promise<string> {
   const backend = requireMuxBackend();
 
+  if (backend === "prise") {
+    return priseHelperAsync("read-screen", priseSurfaceId(surface), String(lines));
+  }
+
   if (backend === "cmux") {
     const { stdout } = await execFileAsync(
       "cmux",
@@ -583,6 +758,15 @@ export async function readScreenAsync(surface: string, lines = 50): Promise<stri
 export function closeSurface(surface: string): void {
   const backend = requireMuxBackend();
 
+  if (backend === "prise") {
+    try {
+      priseHelper("close-pty", priseSurfaceId(surface));
+    } finally {
+      priseRunEvents.delete(surface);
+    }
+    return;
+  }
+
   if (backend === "cmux") {
     execSync(`cmux close-surface --surface ${shellEscape(surface)}`, {
       encoding: "utf8",
@@ -616,6 +800,61 @@ export async function pollForExit(
   options: { interval: number; onTick?: (elapsed: number) => void },
 ): Promise<number> {
   const start = Date.now();
+
+  if (getMuxBackend() === "prise") {
+    const eventFile = priseRunEvents.get(surface);
+    if (!eventFile) {
+      throw new Error(`Missing Prise event stream for surface ${surface}`);
+    }
+
+    let shouldCleanupEventFile = false;
+
+    try {
+      const waitPromise = priseHelperAsyncWithOptions("wait-run-done", [eventFile], { signal });
+
+      while (true) {
+        if (signal.aborted) {
+          throw new Error("Aborted while waiting for subagent to finish");
+        }
+
+        const result = await Promise.race([
+          waitPromise.then((stdout) => ({ done: true as const, stdout })),
+          new Promise<{ done: false }>((resolve, reject) => {
+            if (signal.aborted) return reject(new Error("Aborted"));
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", onAbort);
+              resolve({ done: false });
+            }, options.interval);
+            function onAbort() {
+              clearTimeout(timer);
+              reject(new Error("Aborted"));
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+          }),
+        ]);
+
+        if (result.done) {
+          shouldCleanupEventFile = true;
+          return parseInt(result.stdout, 10);
+        }
+
+        const elapsed = Math.floor((Date.now() - start) / 1000);
+        options.onTick?.(elapsed);
+      }
+    } catch (error) {
+      if (!signal.aborted) {
+        shouldCleanupEventFile = true;
+      }
+      throw error;
+    } finally {
+      priseRunEvents.delete(surface);
+      if (shouldCleanupEventFile) {
+        try {
+          rmSync(eventFile, { force: true });
+        } catch {}
+      }
+    }
+  }
 
   while (true) {
     if (signal.aborted) {

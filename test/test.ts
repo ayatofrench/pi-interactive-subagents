@@ -1,6 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, rmSync, existsSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { visibleWidth } from "@mariozechner/pi-tui";
@@ -16,7 +17,12 @@ import {
   mergeNewEntries,
 } from "../pi-extension/subagents/session.ts";
 
-import { shellEscape, isCmuxAvailable, isWezTermAvailable } from "../pi-extension/subagents/cmux.ts";
+import {
+  shellEscape,
+  isCmuxAvailable,
+  isWezTermAvailable,
+  isPriseAvailable,
+} from "../pi-extension/subagents/cmux.ts";
 import {
   shouldMarkUserTookOver,
   shouldAutoExitOnAgentEnd,
@@ -370,6 +376,35 @@ describe("subagents widget rendering", () => {
   });
 });
 
+describe("subagent env propagation", () => {
+  it("injects Prise mux env for spawned child pi processes", () => {
+    const testApi = (subagentsModule as any).__test__;
+    assert.ok(testApi, "expected subagents test helpers to be exported");
+    assert.equal(typeof testApi.applyMuxEnvOverrides, "function");
+
+    const env = testApi.applyMuxEnvOverrides({}, "prise", {
+      PI_PRISE_CONTROL_DIR: "/tmp/custom-prise-control",
+      PI_PRISE_SOCKET: "/tmp/custom-prise.sock",
+    });
+
+    assert.deepEqual(env, {
+      PI_SUBAGENT_MUX: "prise",
+      PI_PRISE_CONTROL_DIR: "/tmp/custom-prise-control",
+      PI_PRISE_SOCKET: "/tmp/custom-prise.sock",
+    });
+  });
+
+  it("leaves env unchanged for non-Prise backends", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const env = testApi.applyMuxEnvOverrides({ EXISTING: "1" }, "tmux", {
+      PI_PRISE_CONTROL_DIR: "/tmp/custom-prise-control",
+      PI_PRISE_SOCKET: "/tmp/custom-prise.sock",
+    });
+
+    assert.deepEqual(env, { EXISTING: "1" });
+  });
+});
+
 describe("cmux.ts", () => {
   describe("shellEscape", () => {
     it("wraps in single quotes", () => {
@@ -407,5 +442,100 @@ describe("cmux.ts", () => {
       const result = isWezTermAvailable();
       assert.equal(typeof result, "boolean");
     });
+  });
+
+  describe("isPriseAvailable", () => {
+    it("returns boolean based on prise command and socket presence", () => {
+      const result = isPriseAvailable();
+      assert.equal(typeof result, "boolean");
+    });
+  });
+});
+
+describe("Prise event stream scripts", () => {
+  it("run-subagent writes events and removes the spec file", () => {
+    const dir = createTestDir();
+    try {
+      const specFile = join(dir, "run.json");
+      const eventFile = join(dir, "run.mpack");
+      const runnerPath = join(process.cwd(), "pi-extension/subagents/run-subagent.mjs");
+      const helperPath = join(process.cwd(), "pi-extension/subagents/prise-helper.mjs");
+
+      writeFileSync(
+        specFile,
+        JSON.stringify({
+          runId: "test-run",
+          cwd: process.cwd(),
+          argv: [process.execPath, "-e", "process.exit(0)"],
+          env: {},
+          eventFile,
+          cleanupFiles: [],
+        }),
+      );
+
+      execFileSync(process.execPath, [runnerPath, specFile], { stdio: "ignore" });
+      const exitCode = execFileSync(process.execPath, [helperPath, "wait-run-done", eventFile], {
+        encoding: "utf8",
+      }).trim();
+
+      assert.equal(exitCode, "0");
+      assert.equal(existsSync(specFile), false);
+      assert.equal(existsSync(eventFile), true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wait-run-done times out clearly when the event file never appears", () => {
+    const dir = createTestDir();
+    try {
+      const missingEventFile = join(dir, "missing.mpack");
+      const helperPath = join(process.cwd(), "pi-extension/subagents/prise-helper.mjs");
+      const result = spawnSync(process.execPath, [helperPath, "wait-run-done", missingEventFile], {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          PI_PRISE_RUN_START_TIMEOUT_MS: "50",
+        },
+      });
+
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /Timed out waiting for Prise event stream/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("wait-run-done surfaces runner error events", () => {
+    const dir = createTestDir();
+    try {
+      const specFile = join(dir, "run-error.json");
+      const eventFile = join(dir, "run-error.mpack");
+      const runnerPath = join(process.cwd(), "pi-extension/subagents/run-subagent.mjs");
+      const helperPath = join(process.cwd(), "pi-extension/subagents/prise-helper.mjs");
+
+      writeFileSync(
+        specFile,
+        JSON.stringify({
+          runId: "test-error",
+          cwd: process.cwd(),
+          argv: ["/__pi_missing_binary__"],
+          env: {},
+          eventFile,
+          cleanupFiles: [],
+        }),
+      );
+
+      const runner = spawnSync(process.execPath, [runnerPath, specFile], { encoding: "utf8" });
+      assert.notEqual(runner.status, 0);
+
+      const wait = spawnSync(process.execPath, [helperPath, "wait-run-done", eventFile], {
+        encoding: "utf8",
+      });
+      assert.notEqual(wait.status, 0);
+      assert.match(wait.stderr, /spawn .*__pi_missing_binary__|ENOENT|Prise subagent runner failed/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

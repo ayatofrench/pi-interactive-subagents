@@ -11,15 +11,19 @@ import {
   existsSync,
   mkdirSync,
   unlinkSync,
+  rmSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import {
   isMuxAvailable,
   muxSetupHint,
+  getMuxBackend,
   createSurface,
   sendCommand,
   pollForExit,
   closeSurface,
+  registerPriseRun,
+  clearPriseRun,
   shellEscape,
   exitStatusVar,
   renameCurrentTab,
@@ -60,6 +64,43 @@ const SubagentParams = Type.Object({
   ),
 });
 
+const OracleParams = Type.Object({
+  task: Type.String({ description: "Task or question for the oracle" }),
+  context: Type.Optional(Type.String({ description: "Additional context" })),
+  files: Type.Optional(
+    Type.Array(Type.String(), { description: "File paths to inspect first" }),
+  ),
+});
+
+const SearchParams = Type.Object({
+  query: Type.String({ description: "What to search for in the codebase" }),
+  path: Type.Optional(
+    Type.String({ description: "Optional subdirectory to focus the search in" }),
+  ),
+});
+
+const LibrarianParams = Type.Object({
+  task: Type.String({ description: "Research task for the librarian" }),
+  context: Type.Optional(Type.String({ description: "Additional context" })),
+  repo: Type.Optional(Type.String({ description: "Optional repository or URL to inspect" })),
+});
+
+const WorkerParams = Type.Object({
+  task: Type.String({ description: "Implementation task for the worker" }),
+  context: Type.Optional(Type.String({ description: "Additional context or acceptance criteria" })),
+  files: Type.Optional(
+    Type.Array(Type.String(), { description: "File paths to inspect first" }),
+  ),
+});
+
+const ReviewerParams = Type.Object({
+  task: Type.String({ description: "Review task for the reviewer" }),
+  context: Type.Optional(Type.String({ description: "Additional context" })),
+  files: Type.Optional(
+    Type.Array(Type.String(), { description: "File paths to inspect first" }),
+  ),
+});
+
 interface AgentDefaults {
   model?: string;
   tools?: string;
@@ -74,7 +115,16 @@ interface AgentDefaults {
 }
 
 /** Tools that are gated by `spawning: false` */
-const SPAWNING_TOOLS = new Set(["subagent", "subagents_list", "subagent_resume"]);
+const SPAWNING_TOOLS = new Set([
+  "subagent",
+  "oracle",
+  "search",
+  "librarian",
+  "worker",
+  "reviewer",
+  "subagents_list",
+  "subagent_resume",
+]);
 
 /**
  * Resolve the effective set of denied tool names from agent defaults.
@@ -181,6 +231,75 @@ function muxUnavailableResult(kind: "subagents" | "tab-title" = "subagents") {
  */
 function getArtifactDir(sessionDir: string, sessionId: string): string {
   return join(sessionDir, "artifacts", sessionId);
+}
+
+function priseControlDir(): string {
+  return process.env.PI_PRISE_CONTROL_DIR ?? "/tmp/pi-prise-control";
+}
+
+function pruneStalePriseRunFiles(dir: string, maxAgeMs = 24 * 60 * 60 * 1000): void {
+  try {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const name of readdirSync(dir)) {
+      if (!/^run-.*\.(json|mpack)$/.test(name)) continue;
+      const path = join(dir, name);
+      try {
+        if (statSync(path).mtimeMs < cutoff) {
+          rmSync(path, { force: true });
+        }
+      } catch {}
+    }
+  } catch {}
+}
+
+function launchPriseRunner(
+  surface: string,
+  runId: string,
+  spec: {
+    cwd?: string | null;
+    argv: string[];
+    env: Record<string, string>;
+    cleanupFiles?: string[];
+  },
+): void {
+  const controlDir = priseControlDir();
+  const specsDir = join(controlDir, "specs");
+  const eventsDir = join(controlDir, "events");
+  mkdirSync(specsDir, { recursive: true });
+  mkdirSync(eventsDir, { recursive: true });
+  pruneStalePriseRunFiles(specsDir);
+  pruneStalePriseRunFiles(eventsDir);
+
+  const specFile = join(specsDir, `run-${runId}.json`);
+  const eventFile = join(eventsDir, `run-${runId}.mpack`);
+  writeFileSync(
+    specFile,
+    JSON.stringify(
+      {
+        runId,
+        cwd: spec.cwd ?? process.cwd(),
+        argv: spec.argv,
+        env: spec.env,
+        eventFile,
+        cleanupFiles: spec.cleanupFiles ?? [],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  const runnerPath = join(dirname(new URL(import.meta.url).pathname), "run-subagent.mjs");
+  registerPriseRun(surface, eventFile);
+  try {
+    sendCommand(
+      surface,
+      `${shellEscape(process.execPath)} ${shellEscape(runnerPath)} ${shellEscape(specFile)}`,
+    );
+  } catch (error) {
+    clearPriseRun(surface);
+    throw error;
+  }
 }
 
 function formatBytes(bytes: number): string {
@@ -361,7 +480,27 @@ function updateWidget() {
 export const __test__ = {
   borderLine,
   renderSubagentWidgetLines,
+  applyMuxEnvOverrides,
 };
+
+function applyMuxEnvOverrides(
+  envVars: Record<string, string>,
+  backend: ReturnType<typeof getMuxBackend>,
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  if (backend !== "prise") {
+    return envVars;
+  }
+
+  envVars.PI_SUBAGENT_MUX = "prise";
+  if (sourceEnv.PI_PRISE_CONTROL_DIR) {
+    envVars.PI_PRISE_CONTROL_DIR = sourceEnv.PI_PRISE_CONTROL_DIR;
+  }
+  if (sourceEnv.PI_PRISE_SOCKET) {
+    envVars.PI_PRISE_SOCKET = sourceEnv.PI_PRISE_SOCKET;
+  }
+  return envVars;
+}
 
 function startWidgetRefresh() {
   if (widgetInterval) return;
@@ -442,9 +581,11 @@ async function launchSubagent(
     ? params.task
     : `${roleBlock}\n\n${modeHint}\n\n${tabTitleInstruction}\n\n${params.task}\n\n${summaryInstruction}`;
 
+  const backend = getMuxBackend();
+
   // Build pi command
-  const parts: string[] = ["pi"];
-  parts.push("--session", shellEscape(subagentSessionFile));
+  const rawArgs: string[] = ["--session", subagentSessionFile];
+  const shellParts: string[] = ["pi", "--session", shellEscape(subagentSessionFile)];
 
   // For fork mode, create a clean copy of the session that excludes
   // the "Use subagent..." meta-message and tool call that triggered this.
@@ -470,21 +611,25 @@ async function launchSubagent(
     const cleanLines = lines.slice(0, truncateAt);
     forkCleanupFile = join(tmpdir(), `pi-fork-clean-${Date.now()}.jsonl`);
     writeFileSync(forkCleanupFile, cleanLines.join("\n") + "\n", "utf8");
-    parts.push("--fork", shellEscape(forkCleanupFile));
+    rawArgs.push("--fork", forkCleanupFile);
+    shellParts.push("--fork", shellEscape(forkCleanupFile));
   }
 
   const subagentDonePath = join(dirname(new URL(import.meta.url).pathname), "subagent-done.ts");
-  parts.push("-e", shellEscape(subagentDonePath));
+  rawArgs.push("-e", subagentDonePath);
+  shellParts.push("-e", shellEscape(subagentDonePath));
 
   if (effectiveModel) {
     const model = effectiveThinking ? `${effectiveModel}:${effectiveThinking}` : effectiveModel;
-    parts.push("--model", shellEscape(model));
+    rawArgs.push("--model", model);
+    shellParts.push("--model", shellEscape(model));
   }
 
   // Pass agent body as system prompt when configured
   if (identityInSystemPrompt && identity) {
     const flag = systemPromptMode === "replace" ? "--system-prompt" : "--append-system-prompt";
-    parts.push(flag, shellEscape(identity));
+    rawArgs.push(flag, identity);
+    shellParts.push(flag, shellEscape(identity));
   }
 
   if (effectiveTools) {
@@ -494,7 +639,9 @@ async function launchSubagent(
       .map((t) => t.trim())
       .filter((t) => BUILTIN_TOOLS.has(t));
     if (builtins.length > 0) {
-      parts.push("--tools", shellEscape(builtins.join(",")));
+      const toolsValue = builtins.join(",");
+      rawArgs.push("--tools", toolsValue);
+      shellParts.push("--tools", shellEscape(toolsValue));
     }
   }
 
@@ -503,29 +650,35 @@ async function launchSubagent(
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean)) {
-      parts.push(shellEscape(`/skill:${skill}`));
+      const skillArg = `/skill:${skill}`;
+      rawArgs.push(skillArg);
+      shellParts.push(shellEscape(skillArg));
     }
   }
 
   // Build env prefix: denied tools + subagent identity + config dir propagation
-  const envParts: string[] = [];
+  const envVars: Record<string, string> = {};
 
   // Propagate PI_CODING_AGENT_DIR so subagents use the same config root
   if (process.env.PI_CODING_AGENT_DIR) {
-    envParts.push(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)}`);
+    envVars.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
   }
 
   if (denySet.size > 0) {
-    envParts.push(`PI_DENY_TOOLS=${shellEscape([...denySet].join(","))}`);
+    envVars.PI_DENY_TOOLS = [...denySet].join(",");
   }
-  envParts.push(`PI_SUBAGENT_NAME=${shellEscape(params.name)}`);
+  envVars.PI_SUBAGENT_NAME = params.name;
   if (params.agent) {
-    envParts.push(`PI_SUBAGENT_AGENT=${shellEscape(params.agent)}`);
+    envVars.PI_SUBAGENT_AGENT = params.agent;
   }
   if (agentDefs?.autoExit) {
-    envParts.push(`PI_SUBAGENT_AUTO_EXIT=1`);
+    envVars.PI_SUBAGENT_AUTO_EXIT = "1";
   }
-  const envPrefix = envParts.join(" ") + " ";
+  applyMuxEnvOverrides(envVars, backend);
+  const envEntries = Object.entries(envVars);
+  const envPrefix = envEntries.length
+    ? envEntries.map(([key, value]) => `${key}=${shellEscape(value)}`).join(" ") + " "
+    : "";
 
   // Pass task to the sub-agent.
   // For fork mode, pass as a plain quoted argument — the forked session already
@@ -533,7 +686,8 @@ async function launchSubagent(
   // For non-fork mode, write to an artifact file and pass via @file to handle
   // long task descriptions with role/instructions safely.
   if (params.fork) {
-    parts.push(shellEscape(fullTask));
+    rawArgs.push(fullTask);
+    shellParts.push(shellEscape(fullTask));
   } else {
     const sessionId = ctx.sessionManager.getSessionId();
     const artifactDir = getArtifactDir(ctx.sessionManager.getSessionDir(), sessionId);
@@ -548,7 +702,9 @@ async function launchSubagent(
     const artifactPath = join(artifactDir, artifactName);
     mkdirSync(dirname(artifactPath), { recursive: true });
     writeFileSync(artifactPath, fullTask, "utf8");
-    parts.push(`@${artifactPath}`);
+    const taskArg = `@${artifactPath}`;
+    rawArgs.push(taskArg);
+    shellParts.push(taskArg);
   }
 
   // Resolve cwd — param overrides agent default, supports absolute and relative paths.
@@ -563,11 +719,19 @@ async function launchSubagent(
       ? rawCwd
       : join(cwdBase, rawCwd)
     : null;
-  const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
 
-  const piCommand = cdPrefix + envPrefix + parts.join(" ");
-  const command = `${piCommand}; echo '__SUBAGENT_DONE_'${exitStatusVar()}'__'`;
-  sendCommand(surface, command);
+  if (backend === "prise") {
+    launchPriseRunner(surface, id, {
+      cwd: effectiveCwd,
+      argv: ["pi", ...rawArgs],
+      env: envVars,
+    });
+  } else {
+    const cdPrefix = effectiveCwd ? `cd ${shellEscape(effectiveCwd)} && ` : "";
+    const piCommand = cdPrefix + envPrefix + shellParts.join(" ");
+    const command = `${piCommand}; echo '__SUBAGENT_DONE_'${exitStatusVar()}'__'`;
+    sendCommand(surface, command);
+  }
 
   const running: RunningSubagent = {
     id,
@@ -672,6 +836,207 @@ async function watchSubagent(
   }
 }
 
+function validateSubagentStart(
+  params: { agent?: string },
+  ctx: { sessionManager: { getSessionFile(): string | null } },
+) {
+  // Prevent self-spawning (e.g. planner spawning another planner)
+  const currentAgent = process.env.PI_SUBAGENT_AGENT;
+  if (params.agent && currentAgent && params.agent === currentAgent) {
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: `You are the ${currentAgent} agent — do not start another ${currentAgent}. You were spawned to do this work yourself. Complete the task directly.`,
+        },
+      ],
+      details: { error: "self-spawn blocked" },
+    };
+  }
+
+  if (!isMuxAvailable()) {
+    return muxUnavailableResult("subagents");
+  }
+
+  if (!ctx.sessionManager.getSessionFile()) {
+    return {
+      content: [
+        {
+          type: "text" as const,
+          text: "Error: no session file. Start pi with a persistent session to use subagents.",
+        },
+      ],
+      details: { error: "no session file" },
+    };
+  }
+
+  return null;
+}
+
+async function startManagedSubagent(
+  pi: ExtensionAPI,
+  params: typeof SubagentParams.static,
+  ctx: any,
+) {
+  const validation = validateSubagentStart(params, ctx);
+  if (validation) return validation;
+
+  const running = await launchSubagent(params, ctx);
+
+  // Create a separate AbortController for the watcher
+  // (the tool's signal completes when we return)
+  const watcherAbort = new AbortController();
+  running.abortController = watcherAbort;
+
+  startWidgetRefresh();
+
+  watchSubagent(running, watcherAbort.signal)
+    .then((result) => {
+      updateWidget();
+      const sessionRef = result.sessionFile
+        ? `\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`
+        : "";
+      const content =
+        result.exitCode !== 0
+          ? `Sub-agent "${running.name}" failed (exit code ${result.exitCode}).\n\n${result.summary}${sessionRef}`
+          : `Sub-agent "${running.name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
+
+      pi.sendMessage(
+        {
+          customType: "subagent_result",
+          content,
+          display: true,
+          details: {
+            name: running.name,
+            task: running.task,
+            agent: running.agent,
+            exitCode: result.exitCode,
+            elapsed: result.elapsed,
+            sessionFile: result.sessionFile,
+          },
+        },
+        { triggerTurn: true, deliverAs: "steer" },
+      );
+    })
+    .catch((err) => {
+      updateWidget();
+      pi.sendMessage(
+        {
+          customType: "subagent_result",
+          content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
+          display: true,
+          details: { name: running.name, task: running.task, error: err?.message },
+        },
+        { triggerTurn: true, deliverAs: "steer" },
+      );
+    });
+
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text:
+          `Sub-agent "${params.name}" launched and is now running in the background. ` +
+          `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
+          `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
+          `Until then, move on to other work or tell the user you're waiting.`,
+      },
+    ],
+    details: {
+      id: running.id,
+      name: params.name,
+      task: params.task,
+      agent: params.agent,
+      sessionFile: running.sessionFile,
+      status: "started",
+    },
+  };
+}
+
+function renderStartedResult(result: any, theme: any, fallbackName = "(unnamed)") {
+  const details = result.details as any;
+  const name = details?.name ?? fallbackName;
+
+  if (details?.status === "started") {
+    return new Text(
+      theme.fg("accent", "▸") +
+        " " +
+        theme.fg("toolTitle", theme.bold(name)) +
+        theme.fg("dim", " — started"),
+      0,
+      0,
+    );
+  }
+
+  const text = typeof result.content?.[0]?.text === "string" ? result.content[0].text : "";
+  return new Text(theme.fg("dim", text), 0, 0);
+}
+
+function renderTaskPreview(title: string, preview: string, theme: any) {
+  return new Text(
+    "▸ " +
+      theme.fg("toolTitle", theme.bold(title)) +
+      (preview ? "\n" + theme.fg("toolOutput", preview) : ""),
+    0,
+    0,
+  );
+}
+
+function buildOracleTask(params: { task: string; context?: string; files?: string[] }) {
+  const parts = [params.task];
+  if (params.context?.trim()) {
+    parts.push(`Additional context:\n${params.context.trim()}`);
+  }
+  if (params.files?.length) {
+    parts.push(`Inspect these files first:\n${params.files.map((f) => `- ${f}`).join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+function buildSearchTask(params: { query: string; path?: string }) {
+  const scope = params.path?.trim() ? `Focus search under: ${params.path.trim()}` : null;
+  return [
+    `Search the codebase for: ${params.query}`,
+    scope,
+    "Return a concise summary followed by the most relevant files and line ranges.",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function buildLibrarianTask(params: { task: string; context?: string; repo?: string }) {
+  const parts = [params.task];
+  if (params.repo?.trim()) {
+    parts.push(`Repository or URL to inspect:\n${params.repo.trim()}`);
+  }
+  if (params.context?.trim()) {
+    parts.push(`Additional context:\n${params.context.trim()}`);
+  }
+  return parts.join("\n\n");
+}
+
+function buildWorkerTask(params: { task: string; context?: string; files?: string[] }) {
+  const parts = [params.task];
+  if (params.context?.trim()) {
+    parts.push(`Additional context:\n${params.context.trim()}`);
+  }
+  if (params.files?.length) {
+    parts.push(`Inspect these files first:\n${params.files.map((f) => `- ${f}`).join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
+function buildReviewerTask(params: { task: string; context?: string; files?: string[] }) {
+  const parts = [params.task];
+  if (params.context?.trim()) {
+    parts.push(`Additional context:\n${params.context.trim()}`);
+  }
+  if (params.files?.length) {
+    parts.push(`Inspect these files first:\n${params.files.map((f) => `- ${f}`).join("\n")}`);
+  }
+  return parts.join("\n\n");
+}
+
 export default function subagentsExtension(pi: ExtensionAPI) {
   // Capture the UI context for widget updates
   pi.on("session_start", (_event, ctx) => {
@@ -720,111 +1085,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       parameters: SubagentParams,
 
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-        // Prevent self-spawning (e.g. planner spawning another planner)
-        const currentAgent = process.env.PI_SUBAGENT_AGENT;
-        if (params.agent && currentAgent && params.agent === currentAgent) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `You are the ${currentAgent} agent — do not start another ${currentAgent}. You were spawned to do this work yourself. Complete the task directly.`,
-              },
-            ],
-            details: { error: "self-spawn blocked" },
-          };
-        }
-
-        // Validate prerequisites
-        if (!isMuxAvailable()) {
-          return muxUnavailableResult("subagents");
-        }
-
-        if (!ctx.sessionManager.getSessionFile()) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: "Error: no session file. Start pi with a persistent session to use subagents.",
-              },
-            ],
-            details: { error: "no session file" },
-          };
-        }
-
-        // Launch the subagent (creates pane, sends command)
-        const running = await launchSubagent(params, ctx);
-
-        // Create a separate AbortController for the watcher
-        // (the tool's signal completes when we return)
-        const watcherAbort = new AbortController();
-        running.abortController = watcherAbort;
-
-        // Start widget refresh when first agent launches
-        startWidgetRefresh();
-
-        // Fire-and-forget: start watching in background
-        watchSubagent(running, watcherAbort.signal)
-          .then((result) => {
-            updateWidget(); // reflect removal from Map immediately
-            const sessionRef = result.sessionFile
-              ? `\n\nSession: ${result.sessionFile}\nResume: pi --session ${result.sessionFile}`
-              : "";
-            const content =
-              result.exitCode !== 0
-                ? `Sub-agent "${running.name}" failed (exit code ${result.exitCode}).\n\n${result.summary}${sessionRef}`
-                : `Sub-agent "${running.name}" completed (${formatElapsed(result.elapsed)}).\n\n${result.summary}${sessionRef}`;
-
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content,
-                display: true,
-                details: {
-                  name: running.name,
-                  task: running.task,
-                  agent: running.agent,
-                  exitCode: result.exitCode,
-                  elapsed: result.elapsed,
-                  sessionFile: result.sessionFile,
-                },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          })
-          .catch((err) => {
-            updateWidget();
-            pi.sendMessage(
-              {
-                customType: "subagent_result",
-                content: `Sub-agent "${running.name}" error: ${err?.message ?? String(err)}`,
-                display: true,
-                details: { name: running.name, task: running.task, error: err?.message },
-              },
-              { triggerTurn: true, deliverAs: "steer" },
-            );
-          });
-
-        // Return immediately
-        return {
-          content: [
-            {
-              type: "text",
-              text:
-                `Sub-agent "${params.name}" launched and is now running in the background. ` +
-                `Do NOT generate or assume any results — you have no idea what the sub-agent will do or produce. ` +
-                `The results will be delivered to you automatically as a steer message when the sub-agent finishes. ` +
-                `Until then, move on to other work or tell the user you're waiting.`,
-            },
-          ],
-          details: {
-            id: running.id,
-            name: params.name,
-            task: params.task,
-            agent: params.agent,
-            sessionFile: running.sessionFile,
-            status: "started",
-          },
-        };
+        return startManagedSubagent(pi, params, ctx);
       },
 
       renderCall(args, theme) {
@@ -853,24 +1114,173 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       },
 
       renderResult(result, _opts, theme) {
-        const details = result.details as any;
-        const name = details?.name ?? "(unnamed)";
+        return renderStartedResult(result, theme);
+      },
+    });
 
-        // "Started" result — tool returned immediately
-        if (details?.status === "started") {
-          return new Text(
-            theme.fg("accent", "▸") +
-              " " +
-              theme.fg("toolTitle", theme.bold(name)) +
-              theme.fg("dim", " — started"),
-            0,
-            0,
-          );
-        }
+  // ── deterministic built-in subagent tools ──
+  if (shouldRegister("oracle"))
+    pi.registerTool({
+      name: "oracle",
+      label: "Oracle",
+      description:
+        "Launch the built-in oracle subagent for architecture review, debugging, deep code review, and implementation planning. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the oracle runs asynchronously in the background and sends its result back later as a steer message.",
+      promptSnippet:
+        "Launch the built-in oracle subagent for architecture review, debugging, deep code review, and implementation planning. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the oracle runs asynchronously in the background and sends its result back later as a steer message.",
+      parameters: OracleParams,
 
-        // Fallback (shouldn't happen)
-        const text = typeof result.content?.[0]?.text === "string" ? result.content[0].text : "";
-        return new Text(theme.fg("dim", text), 0, 0);
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return startManagedSubagent(
+          pi,
+          {
+            name: "Oracle",
+            agent: "oracle",
+            task: buildOracleTask(params),
+          },
+          ctx,
+        );
+      },
+
+      renderCall(args, theme) {
+        return renderTaskPreview("Oracle", args.task ?? "", theme);
+      },
+
+      renderResult(result, _opts, theme) {
+        return renderStartedResult(result, theme, "Oracle");
+      },
+    });
+
+  if (shouldRegister("search"))
+    pi.registerTool({
+      name: "search",
+      label: "Search",
+      description:
+        "Launch the built-in search subagent for fast codebase reconnaissance, implementation lookup, and pattern discovery. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the search subagent runs asynchronously in the background and sends its result back later as a steer message.",
+      promptSnippet:
+        "Launch the built-in search subagent for fast codebase reconnaissance, implementation lookup, and pattern discovery. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the search subagent runs asynchronously in the background and sends its result back later as a steer message.",
+      parameters: SearchParams,
+
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return startManagedSubagent(
+          pi,
+          {
+            name: "Search",
+            agent: "search",
+            task: buildSearchTask(params),
+          },
+          ctx,
+        );
+      },
+
+      renderCall(args, theme) {
+        return renderTaskPreview("Search", args.query ?? "", theme);
+      },
+
+      renderResult(result, _opts, theme) {
+        return renderStartedResult(result, theme, "Search");
+      },
+    });
+
+  if (shouldRegister("librarian"))
+    pi.registerTool({
+      name: "librarian",
+      label: "Librarian",
+      description:
+        "Launch the built-in librarian subagent for external library research, unfamiliar repository exploration, and documentation investigation. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the librarian runs asynchronously in the background and sends its result back later as a steer message.",
+      promptSnippet:
+        "Launch the built-in librarian subagent for external library research, unfamiliar repository exploration, and documentation investigation. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the librarian runs asynchronously in the background and sends its result back later as a steer message.",
+      parameters: LibrarianParams,
+
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return startManagedSubagent(
+          pi,
+          {
+            name: "Librarian",
+            agent: "librarian",
+            task: buildLibrarianTask(params),
+          },
+          ctx,
+        );
+      },
+
+      renderCall(args, theme) {
+        return renderTaskPreview("Librarian", args.task ?? "", theme);
+      },
+
+      renderResult(result, _opts, theme) {
+        return renderStartedResult(result, theme, "Librarian");
+      },
+    });
+
+  if (shouldRegister("worker"))
+    pi.registerTool({
+      name: "worker",
+      label: "Worker",
+      description:
+        "Launch the built-in worker subagent for implementation, verification, and focused code changes. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the worker runs asynchronously in the background and sends its result back later as a steer message.",
+      promptSnippet:
+        "Launch the built-in worker subagent for implementation, verification, and focused code changes. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the worker runs asynchronously in the background and sends its result back later as a steer message.",
+      parameters: WorkerParams,
+
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return startManagedSubagent(
+          pi,
+          {
+            name: "Worker",
+            agent: "worker",
+            task: buildWorkerTask(params),
+          },
+          ctx,
+        );
+      },
+
+      renderCall(args, theme) {
+        return renderTaskPreview("Worker", args.task ?? "", theme);
+      },
+
+      renderResult(result, _opts, theme) {
+        return renderStartedResult(result, theme, "Worker");
+      },
+    });
+
+  if (shouldRegister("reviewer"))
+    pi.registerTool({
+      name: "reviewer",
+      label: "Reviewer",
+      description:
+        "Launch the built-in reviewer subagent for code review, correctness checks, and focused audit feedback. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the reviewer runs asynchronously in the background and sends its result back later as a steer message.",
+      promptSnippet:
+        "Launch the built-in reviewer subagent for code review, correctness checks, and focused audit feedback. " +
+        "IMPORTANT: This tool returns IMMEDIATELY — the reviewer runs asynchronously in the background and sends its result back later as a steer message.",
+      parameters: ReviewerParams,
+
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return startManagedSubagent(
+          pi,
+          {
+            name: "Reviewer",
+            agent: "reviewer",
+            task: buildReviewerTask(params),
+          },
+          ctx,
+        );
+      },
+
+      renderCall(args, theme) {
+        return renderTaskPreview("Reviewer", args.task ?? "", theme);
+      },
+
+      renderResult(result, _opts, theme) {
+        return renderStartedResult(result, theme, "Reviewer");
       },
     });
 
@@ -1075,34 +1485,49 @@ export default function subagentsExtension(pi: ExtensionAPI) {
 
         const surface = createSurface(name);
         await new Promise<void>((resolve) => setTimeout(resolve, 500));
+        const backend = getMuxBackend();
 
         // Build pi resume command
-        const parts = ["pi", "--session", shellEscape(params.sessionPath)];
+        const rawArgs = ["--session", params.sessionPath];
+        const shellParts = ["pi", "--session", shellEscape(params.sessionPath)];
 
         // Load subagent-done extension so the agent can self-terminate if needed
         const subagentDonePath = join(
           dirname(new URL(import.meta.url).pathname),
           "subagent-done.ts",
         );
-        parts.push("-e", shellEscape(subagentDonePath));
+        rawArgs.push("-e", subagentDonePath);
+        shellParts.push("-e", shellEscape(subagentDonePath));
 
         let cleanupMsgFile: string | undefined;
         if (params.message) {
           const msgFile = join(tmpdir(), `subagent-resume-${Date.now()}.md`);
           writeFileSync(msgFile, params.message, "utf8");
           cleanupMsgFile = msgFile;
-          parts.push(`@${msgFile}`);
+          rawArgs.push(`@${msgFile}`);
+          shellParts.push(`@${msgFile}`);
         }
 
         // Build env prefix — propagate PI_CODING_AGENT_DIR for config isolation
-        const resumeEnvParts: string[] = [];
+        const resumeEnvVars: Record<string, string> = {};
         if (process.env.PI_CODING_AGENT_DIR) {
-          resumeEnvParts.push(`PI_CODING_AGENT_DIR=${shellEscape(process.env.PI_CODING_AGENT_DIR)}`);
+          resumeEnvVars.PI_CODING_AGENT_DIR = process.env.PI_CODING_AGENT_DIR;
         }
-        const resumeEnvPrefix = resumeEnvParts.length > 0 ? resumeEnvParts.join(" ") + " " : "";
-
-        const command = `${resumeEnvPrefix}${parts.join(" ")}${cleanupMsgFile ? `; rm -f ${shellEscape(cleanupMsgFile)}` : ""}; echo '__SUBAGENT_DONE_'${exitStatusVar()}'__'`;
-        sendCommand(surface, command);
+        applyMuxEnvOverrides(resumeEnvVars, backend);
+        if (backend === "prise") {
+          launchPriseRunner(surface, `resume-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`, {
+            argv: ["pi", ...rawArgs],
+            env: resumeEnvVars,
+            cleanupFiles: cleanupMsgFile ? [cleanupMsgFile] : [],
+          });
+        } else {
+          const resumeEnvEntries = Object.entries(resumeEnvVars);
+          const resumeEnvPrefix = resumeEnvEntries.length > 0
+            ? resumeEnvEntries.map(([key, value]) => `${key}=${shellEscape(value)}`).join(" ") + " "
+            : "";
+          const command = `${resumeEnvPrefix}${shellParts.join(" ")}${cleanupMsgFile ? `; rm -f ${shellEscape(cleanupMsgFile)}` : ""}; echo '__SUBAGENT_DONE_'${exitStatusVar()}'__'`;
+          sendCommand(surface, command);
+        }
 
         // Register as a running subagent for widget tracking
         const id = Math.random().toString(16).slice(2, 10);

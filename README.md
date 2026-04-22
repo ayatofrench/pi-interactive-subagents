@@ -35,6 +35,7 @@ Supported multiplexers:
 - [tmux](https://github.com/tmux/tmux)
 - [zellij](https://zellij.dev)
 - [WezTerm](https://wezfurlong.org/wezterm/) (terminal emulator with built-in multiplexing)
+- [Prise](https://github.com/rockorager/prise) (opens subagents in new tabs via a companion config)
 
 Start pi inside one of them:
 
@@ -46,19 +47,50 @@ tmux new -A -s pi 'pi'
 zellij --session pi   # then run: pi
 # or
 # just run pi inside WezTerm — no wrapper needed
+# or
+PI_SUBAGENT_MUX=prise prise
 ```
 
-Optional: set `PI_SUBAGENT_MUX=cmux|tmux|zellij|wezterm` to force a specific backend.
+Optional: set `PI_SUBAGENT_MUX=cmux|tmux|zellij|wezterm|prise` to force a specific backend.
+
+### Prise setup
+
+Prise does not currently expose a public CLI for creating tabs/panes in the active client, so this package uses a small companion config that polls a control directory and opens subagents in **new Prise tabs**.
+
+1. Copy `docs/prise-init.lua` into your `~/.config/prise/init.lua`, or merge its companion block into your existing config.
+2. Start Prise with:
+
+```bash
+export PI_SUBAGENT_MUX=prise
+export PI_PRISE_CONTROL_DIR=/tmp/pi-prise-control   # optional, useful if multiple Prise clients run at once
+prise
+```
+
+If you use only one Prise client, the default control directory is already `/tmp/pi-prise-control`.
+
+Prise completion tracking uses MessagePack event files under that control directory instead of terminal screen scraping.
+
+#### Prise troubleshooting
+
+- If tab creation fails, make sure your `~/.config/prise/init.lua` includes the companion block from `docs/prise-init.lua`.
+- If subagents never start, verify the Prise socket exists at `/tmp/prise-$(id -u).sock` (or your `PI_PRISE_SOCKET` override).
+- If completion hangs, inspect `/tmp/pi-prise-control/events/run-*.mpack` and `/tmp/pi-prise-control/specs/run-*.json`.
+- If you run multiple Prise clients, set a unique `PI_PRISE_CONTROL_DIR` per client.
 
 ## What's Included
 
 ### Extensions
 
-**Subagents** — 4 tools + 3 commands:
+**Subagents** — 9 tools + 3 commands:
 
 | Tool              | Description                                                                     |
 | ----------------- | ------------------------------------------------------------------------------- |
 | `subagent`        | Spawn a sub-agent in a dedicated multiplexer pane (async — returns immediately) |
+| `oracle`          | Launch the built-in oracle subagent for review, debugging, and architecture     |
+| `search`          | Launch the built-in search subagent for codebase reconnaissance                  |
+| `librarian`       | Launch the built-in librarian subagent for docs/library/repo research           |
+| `worker`          | Launch the built-in worker subagent for implementation and verification         |
+| `reviewer`        | Launch the built-in reviewer subagent for code review and audit feedback        |
 | `subagents_list`  | List available agent definitions                                                |
 | `set_tab_title`   | Update tab/window title to show progress                                        |
 | `subagent_resume` | Resume a previous sub-agent session (async)                                     |
@@ -84,8 +116,10 @@ Optional: set `PI_SUBAGENT_MUX=cmux|tmux|zellij|wezterm` to force a specific bac
 | **scout**         | Haiku                  | Fast codebase reconnaissance — maps files, patterns, conventions                         |
 | **worker**        | Sonnet                 | Implements tasks from todos — writes code, runs tests, makes polished commits            |
 | **reviewer**      | Opus (medium thinking) | Reviews code for bugs, security issues, correctness                                      |
+| **oracle**        | Opus (medium thinking) | High-judgment advisor for architecture, debugging strategy, and deep review              |
+| **search**        | Haiku                  | Fast implementation and pattern lookup across the local codebase                         |
+| **librarian**     | Sonnet                 | Research specialist for external libraries, repos, and documentation                     |
 | **visual-tester** | Sonnet                 | Visual QA via Chrome CDP — screenshots, responsive testing, interaction testing          |
-
 Agent discovery follows priority: **project-local** (`.pi/agents/`) > **global** (`~/.pi/agent/agents/`) > **package-bundled**. Override any bundled agent by placing your own version in the higher-priority location.
 
 ---
@@ -217,7 +251,7 @@ You are a specialized agent that does X...
 | `thinking`    | string  | Thinking level: `minimal`, `medium`, `high`                                                                                                                                                                                                                                 |
 | `tools`       | string  | Comma-separated **native pi tools only**: `read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`                                                                                                                                                                             |
 | `skills`      | string  | Comma-separated skill names to auto-load                                                                                                                                                                                                                                    |
-| `spawning`    | boolean | Set `false` to deny all subagent-spawning tools                                                                                                                                                                                                                             |
+| `spawning`    | boolean | Set `false` to deny all subagent-launching tools                                                                                                                                                                                                                             |
 | `deny-tools`  | string  | Comma-separated extension tool names to deny                                                                                                                                                                                                                                |
 | `auto-exit`   | boolean | Auto-shutdown when the agent finishes its turn — no `subagent_done` call needed. If the user sends any input, auto-exit is permanently disabled and the user takes over the session. Recommended for autonomous agents (scout, worker); not for interactive ones (planner). |
 | `cwd`         | string  | Default working directory (absolute or relative to project root)                                                                                                                                                                                                            |
@@ -254,7 +288,7 @@ By default, every sub-agent can spawn further sub-agents. Control this with fron
 
 ### `spawning: false`
 
-Denies all spawning tools (`subagent`, `subagents_list`, `subagent_resume`):
+Denies all spawning tools (`subagent`, `oracle`, `search`, `librarian`, `worker`, `reviewer`, `subagents_list`, `subagent_resume`):
 
 ```yaml
 ---
@@ -340,6 +374,7 @@ Every sub-agent session displays a compact tools widget showing available and de
   - [tmux](https://github.com/tmux/tmux)
   - [zellij](https://zellij.dev)
   - [WezTerm](https://wezfurlong.org/wezterm/)
+  - [Prise](https://github.com/rockorager/prise)
 
 ```bash
 cmux pi
@@ -349,12 +384,16 @@ tmux new -A -s pi 'pi'
 zellij --session pi   # then run: pi
 # or
 # just run pi inside WezTerm
+# or
+PI_SUBAGENT_MUX=prise prise
 ```
+
+For Prise, also install the companion config from `docs/prise-init.lua`.
 
 Optional backend override:
 
 ```bash
-export PI_SUBAGENT_MUX=cmux   # or tmux, zellij, wezterm
+export PI_SUBAGENT_MUX=prise   # or cmux, tmux, zellij, wezterm
 ```
 
 ## License
